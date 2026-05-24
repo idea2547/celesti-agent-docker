@@ -1,0 +1,7 @@
+.git
+.env
+*.pyc
+__pycache__
+.heroku/
+.next/
+node_modules/

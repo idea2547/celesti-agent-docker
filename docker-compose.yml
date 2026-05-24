@@ -1,0 +1,38 @@
+services:
+  # ── Demo agent container ──────────────────────────────────
+  # Each Celesti client gets their own container with unique profile + keys
+  agent-demo:
+    build: .
+    container_name: celesti-agent-demo
+    restart: unless-stopped
+    environment:
+      # Client identity
+      - CLIENT_ID=${CLIENT_ID:-demo-client}
+      - HERMES_PROFILE=${CLIENT_ID:-demo-client}
+      # LLM config — wafer.ai GLM-5.1
+      - HERMES_MODEL=${HERMES_MODEL:-GLM-5.1}
+      - HERMES_PROVIDER=${HERMES_PROVIDER:-custom}
+      - HERMES_BASE_URL=${HERMES_BASE_URL:-https://pass.wafer.ai/v1}
+      - HERMES_API_KEY=${HERMES_API_KEY}
+      # Additional provider keys for fallback
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
+      - GROQ_API_KEY=${GROQ_API_KEY:-}
+      # PocketBase
+      - POCKETBASE_URL=${POCKETBASE_URL:-}
+      - POCKETBASE_ADMIN_EMAIL=${POCKETBASE_ADMIN_EMAIL:-}
+      - POCKETBASE_ADMIN_PASSWORD=${POCKETBASE_ADMIN_PASSWORD:-}
+      # Control plane
+      - CELESTI_API_URL=${CELESTI_API_URL:-http://host.docker.internal:3000}
+      - AGENT_TOKEN=${AGENT_TOKEN:-demo-agent-token}
+      - BRIDGE_POLL_INTERVAL=${BRIDGE_POLL_INTERVAL:-5}
+      # Gateway mode (start Hermes gateway for persistent agent)
+      - GATEWAY_MODE=${GATEWAY_MODE:-false}
+    volumes:
+      - demo-hermes:/app/.hermes
+      - demo-workdir:/app/workdir
+    ports:
+      - "3001:3001"  # Health check
+
+volumes:
+  demo-hermes:
+  demo-workdir:
