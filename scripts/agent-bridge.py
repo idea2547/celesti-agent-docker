@@ -5,10 +5,11 @@ Celesti Agent Bridge — connects a per-user Hermes Agent to the Celesti control
 Runs as a background process inside the Docker container:
 - POST /api/agent-bridge/status every N seconds (heartbeat)
 - GET /api/agent-bridge/commands every N seconds (fetch pending commands)
-- When commands arrive, runs them through Hermes Agent and posts results
+- When commands arrive, runs them through Hermes Agent with STREAMING output
+- Streams each chunk to agent_updates for real-time browser consumption
 
 Env vars:
-  CELESTI_API_URL  — Control plane URL (e.g., https://celesti.app or http://host.docker.internal:3000)
+  CELESTI_API_URL  — Control plane URL (e.g., https://celesti.app)
   CLIENT_ID        — This container's client identifier
   AGENT_TOKEN      — Auth token (matches agent_clients.agent_token in PocketBase)
   BRIDGE_POLL_INTERVAL — Seconds between polls (default: 5)
@@ -72,35 +73,18 @@ def get_commands():
         log(f"Get commands failed: {e}")
     return []
 
-def execute_hermes(command_text: str) -> str:
-    """Run a command through Hermes Agent CLI and return the output."""
-    try:
-        result = subprocess.run(
-            ["hermes", "--profile", HERMES_PROFILE, "chat", "-q", command_text],
-            capture_output=True,
-            text=True,
-            timeout=120,
-            env={**os.environ, "OPENAI_API_KEY": os.environ.get("HERMES_API_KEY", "")},
-        )
-        output = result.stdout.strip()
-        if not output and result.stderr:
-            output = f"Error: {result.stderr.strip()}"
-        return output or "(no output)"
-    except subprocess.TimeoutExpired:
-        return "Error: Hermes Agent timed out (120s)"
-    except Exception as e:
-        return f"Error: {e}"
-
-def post_result(command_id: str, result: str):
-    """Post command execution result back to control plane."""
+def post_update(update_type: str, content: str, command_id: str = "", metadata: dict = None):
+    """Post an update (stream chunk or final result) to canvas-updates."""
     try:
         payload = {
             "client_id": CLIENT_ID,
-            "update_type": "agent_response",
-            "content": result[:5000],
-            "metadata": {"command_id": command_id},
+            "update_type": update_type,
+            "content": content[:10000],
+            "metadata": metadata or {},
             "timestamp": time.time(),
         }
+        if command_id:
+            payload["command_id"] = command_id
         requests.post(
             f"{API_URL}/api/agent-bridge/canvas-updates",
             json=payload,
@@ -112,10 +96,80 @@ def post_result(command_id: str, result: str):
             timeout=10,
         )
     except Exception as e:
-        log(f"Result post failed: {e}")
+        log(f"Update post failed: {e}")
+
+def execute_hermes_streaming(command_text: str, command_id: str):
+    """
+    Run a command through Hermes Agent CLI with streaming output.
+    Each line of output is posted as a stream_delta update,
+    and the full result is posted as agent_response when done.
+    """
+    log(f"Executing (streaming): {command_text[:80]}...")
+
+    # Post "thinking" status
+    post_update("stream_start", "", command_id, {"prompt": command_text[:200]})
+
+    full_output = ""
+
+    try:
+        env = {**os.environ, "OPENAI_API_KEY": os.environ.get("HERMES_API_KEY", "")}
+        proc = subprocess.Popen(
+            ["hermes", "--profile", HERMES_PROFILE, "chat", "-q", command_text],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+
+        # Read stdout line by line for streaming
+        buffer = ""
+        last_chunk_time = time.time()
+
+        for line in proc.stdout:
+            full_output += line
+            buffer += line
+
+            # Send chunks every ~200ms or when buffer gets big
+            now = time.time()
+            if now - last_chunk_time >= 0.2 or len(buffer) >= 500:
+                post_update("stream_delta", buffer, command_id)
+                buffer = ""
+                last_chunk_time = now
+
+        # Wait for process to finish
+        proc.wait(timeout=120)
+
+        # Send any remaining buffer
+        if buffer:
+            post_update("stream_delta", buffer, command_id)
+
+        # Check stderr
+        if not full_output and proc.stderr:
+            stderr = proc.stderr.read()
+            if stderr:
+                full_output = f"Error: {stderr.strip()}"
+                post_update("stream_delta", full_output, command_id)
+
+    except subprocess.TimeoutExpired:
+        full_output = "Error: Hermes Agent timed out (120s)"
+        post_update("stream_delta", full_output, command_id)
+        try:
+            proc.kill()
+        except:
+            pass
+    except Exception as e:
+        full_output = f"Error: {e}"
+        post_update("stream_delta", full_output, command_id)
+
+    if not full_output.strip():
+        full_output = "(no output)"
+
+    # Post final result
+    post_update("agent_response", full_output, command_id, {"model": "GLM-5.1", "provider": "wafer.ai"})
+    log(f"Completed [{command_id}]: {full_output[:100]}...")
 
 def process_command(cmd):
-    """Execute a single command and post the result."""
+    """Execute a single command with streaming output."""
     cmd_id = cmd.get("id", "")
     cmd_type = cmd.get("command_type", "text")
     cmd_content = cmd.get("content", "")
@@ -126,16 +180,34 @@ def process_command(cmd):
     processed_commands.add(cmd_id)
     log(f"Processing command [{cmd_id}]: {cmd_content[:80]}...")
 
-    # Execute through Hermes Agent
-    result = execute_hermes(cmd_content)
-    log(f"Result [{cmd_id}]: {result[:100]}...")
+    # Update status to working
+    try:
+        requests.post(
+            f"{API_URL}/api/agent-bridge/status",
+            json={"client_id": CLIENT_ID, "status": "running", "is_working": True, "last_heartbeat": time.time(), "sessions_count": 0},
+            headers={"X-Client-ID": CLIENT_ID, "X-Agent-Token": AGENT_TOKEN, "Content-Type": "application/json"},
+            timeout=10,
+        )
+    except:
+        pass
 
-    # Post result back
-    post_result(cmd_id, result)
+    # Execute with streaming
+    execute_hermes_streaming(cmd_content, cmd_id)
+
+    # Update status to idle
+    try:
+        requests.post(
+            f"{API_URL}/api/agent-bridge/status",
+            json={"client_id": CLIENT_ID, "status": "running", "is_working": False, "last_heartbeat": time.time(), "sessions_count": 0},
+            headers={"X-Client-ID": CLIENT_ID, "X-Agent-Token": AGENT_TOKEN, "Content-Type": "application/json"},
+            timeout=10,
+        )
+    except:
+        pass
 
 def main():
     log(f"Bridge starting — client: {CLIENT_ID}, api: {API_URL}")
-    log(f"Polling every {POLL_INTERVAL}s")
+    log(f"Polling every {POLL_INTERVAL}s, streaming output enabled")
 
     tick = 0
     while True:
